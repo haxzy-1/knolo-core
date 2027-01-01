@@ -254,7 +254,7 @@ Commands:
   verify-run <run-log>    Verify a run log offline
   run                     Redact, seal, export, report, journal, or verify a run tree
   explain <receipt>       Verify and explain a query receipt
-  receipt                 Export, verify, cite, journal, or report a portable receipt
+  receipt                 Export, verify, select, cite, journal, or report a portable receipt
   lock                    Show current and previous knolo.lock.json pins
   diff <pack-a> <pack-b>  Compare pack identities and source/chunk counts
   dev                     Watch config/sources and rebuild on change
@@ -324,6 +324,7 @@ ${describeRegistryListPages('packs')}
     receipt: `Usage: knolo receipt export <receipt-id> [--audit-dir <dir> | --config <knolo-mcp.json>] [--policy <policy.json>] [--out <file>] [--pack-ref <publisher/slug@version>] [--principal <id>] [--redact]
        knolo receipt export --all [--audit-dir <dir> | --config <knolo-mcp.json>] [--policy <policy.json>] --out <dir> [--pack-ref <publisher/slug@version>] [--principal <id>] [--redact]
        knolo receipt verify <bundle.json> --pack <image | publisher/slug@version> [--strict]
+       knolo receipt select <bundle.json>... --pack <image | publisher/slug@version> --span <objectId:start:end> [--span ...]
        knolo receipt cite <bundle.json> --pack <image | publisher/slug@version> [--out <file>] [--strict]
        knolo receipt cite <bundle.json> --pack <image | publisher/slug@version> --answer <file> [--receipt <bundle.json>] [--out <file>]
        knolo receipt journal verify|migrate|prune|checkpoint [--audit-dir <dir> | --config <knolo-mcp.json>]
@@ -334,6 +335,7 @@ Exports an openclaw-knolo-query-v1 or knolo-mcp-evidence-receipt-v1 record as a 
 With --all, walks auditDir, exports qualifying query receipts to --out <dir>, and writes manifest.json.
 The bundle carries the pack pin, the principal, and the policy JSON. The image stores only the policy root.
 Verify checks the bundle against a local image file or a knolo.lock.json cache entry.
+select finds the fewest verified query bundles covering all requested byte spans.
 cite prints a knolo-verified-answer-v1 object after that check succeeds. The object names the bundle file hash and the pack pin. It does not cover an answer sentence.
 A publisher/slug@version argument is not downloaded. Receipt verify does not contact a registry.
 The image is not rebuilt.

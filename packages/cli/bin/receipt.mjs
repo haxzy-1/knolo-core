@@ -12,6 +12,12 @@ import {
 } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import {
+  coverage,
+  minimumCover,
+  parseSelection,
+  selectUsage,
+} from './receipt-select.mjs';
 import { cachePath } from './registry/lockfile.mjs';
 
 const MAX_IMAGE_BYTES = 512 * 1024 * 1024;
@@ -29,6 +35,7 @@ const HEX_64 = /^[a-f0-9]{64}$/;
 export async function runReceiptCli(args, options = {}) {
   const action = args[0];
   if (action === 'export') return exportReceipt(args.slice(1), options);
+  if (action === 'select') return selectBundles(args.slice(1), options);
   if (action === 'verify') return verifyBundle(args.slice(1), options);
   if (action === 'cite') return citeBundle(args.slice(1), options);
   if (action === 'journal') {
@@ -46,6 +53,7 @@ function usage() {
   return `Usage: knolo receipt export <receipt-id> [--audit-dir <dir> | --config <knolo-mcp.json>] [--policy <policy.json>] [--out <file>] [--pack-ref <publisher/slug@version>] [--principal <id>] [--redact]
        knolo receipt export --all [--audit-dir <dir> | --config <knolo-mcp.json>] [--policy <policy.json>] --out <dir> [--pack-ref <publisher/slug@version>] [--principal <id>] [--redact]
        knolo receipt verify <bundle.json> --pack <image | publisher/slug@version> [--strict]
+       ${selectUsage}
        knolo receipt cite <bundle.json> --pack <image | publisher/slug@version> [--out <file>] [--strict]
        knolo receipt cite <bundle.json> --pack <image | publisher/slug@version> --answer <file> [--receipt <bundle.json>] [--cortex-answer <file>] [--journal-seq <n>] [--out <file>]
        knolo receipt cite --verify-answer <verified-answer.json> --answer <file> --pack <image | publisher/slug@version> [--receipt <bundle.json>]
@@ -55,6 +63,7 @@ function usage() {
 
 Exports a portable bundle for an openclaw-knolo-query-v1 or knolo-mcp-evidence-receipt-v1 record.
 With --all, walks auditDir, exports qualifying query receipts to --out <dir>, and writes manifest.json.
+select finds the fewest verified query bundles covering all requested byte spans.
 Verify checks that bundle against a local image file or a lockfile cache entry.
 cite prints a knolo-verified-answer-v1 object after that check succeeds.
 With --answer, cite writes knolo-verified-answer-v2, which also covers the answer digest and receipt ids.
@@ -362,6 +371,74 @@ async function assertDirectoryTarget(outDir) {
   }
 }
 
+async function selectBundles(args, options) {
+  const { files, spans, pack } = parseSelection(args);
+  const cwd = options.cwd ?? process.cwd();
+  const homeDir = options.homeDir ?? homedir();
+  const core = requiredCore(options.core);
+  const candidates = [];
+  const resolved = await resolvePack(pack, cwd, homeDir, 'select');
+  const image = await readResolvedImage(resolved, 'select', core);
+  let first;
+  let covered = 0;
+
+  // Replay every input, even after finding a complete cover. Retain only
+  // file metadata and masks, never queries, excerpts or complete bundles.
+  for (const [i, file] of files.entries()) {
+    try {
+      const { data: bundle, raw } = await readJsonFile(
+        path.resolve(cwd, file),
+        'Receipt bundle'
+      );
+      checkReference(bundle, resolved.reference);
+      const report = core.verifyKnoloReceiptBundleV1(bundle, image);
+      if (
+        report.ok !== true ||
+        report.type !== QUERY_VERSION ||
+        report.integrity !== 'record-and-replay' ||
+        report.decision !== 'allow'
+      ) {
+        throw new Error('Expected an allowed, replayed query bundle.');
+      }
+      first ??= report;
+      if (first.principal !== report.principal)
+        throw new Error('Cannot combine different principals.');
+      const mask = coverage(spans, bundle.receipt.returned);
+      covered |= mask;
+      candidates.push({
+        mask,
+        bytes: raw.byteLength,
+        bundleSha256: 'sha256-' + digest(raw),
+        redactedCaller: report.redactedCaller,
+      });
+    } catch (error) {
+      throw new Error(`Receipt select input ${i + 1}: ${messageOf(error)}`);
+    }
+  }
+  const best = minimumCover(candidates, spans.length);
+  if (!best) {
+    const missing = spans.flatMap((_, i) =>
+      covered & (1 << i) ? [] : [i + 1]
+    );
+    throw new Error(`No returned range covers span(s): ${missing.join(', ')}.`);
+  }
+  const result = {
+    version: 'knolo-receipt-selection-v1',
+    pack: { byteSha256: first.byteSha256, stateRoot: first.stateRoot },
+    totalBytes: best.bytes,
+    selected: best.indices.map((i) => {
+      const { mask, ...metadata } = candidates[i];
+      return {
+        input: i + 1,
+        ...metadata,
+        covers: spans.flatMap((_, bit) => (mask & (1 << bit) ? [bit + 1] : [])),
+      };
+    }),
+  };
+  (options.print ?? console.log)(JSON.stringify(result, null, 2));
+  return result;
+}
+
 async function verifyBundle(args, options) {
   const { positional, flags } = parseFlags(args);
   const bundlePath = positional[0];
@@ -654,13 +731,21 @@ async function cortexAnswerRootFromFile(filePath, answerText) {
 
 async function readBundleImage(bundle, spec, action, { cwd, homeDir, core }) {
   const resolved = await resolvePack(spec, cwd, homeDir, action);
+  checkReference(bundle, resolved.reference);
+  return readResolvedImage(resolved, action, core);
+}
+
+function checkReference(bundle, reference) {
   if (
     bundle?.pack?.reference &&
-    resolved.reference &&
-    bundle.pack.reference !== resolved.reference
+    reference &&
+    bundle.pack.reference !== reference
   ) {
     throw new Error('Receipt bundle pack reference does not match --pack.');
   }
+}
+
+async function readResolvedImage(resolved, action, core) {
   let bytes;
   try {
     bytes = await readImage(resolved.filePath);
@@ -846,6 +931,10 @@ async function readImage(filePath) {
 }
 
 async function readJson(filePath, label) {
+  return (await readJsonFile(filePath, label)).data;
+}
+
+async function readJsonFile(filePath, label) {
   let bytes;
   try {
     const metadata = await stat(filePath);
@@ -863,10 +952,15 @@ async function readJson(filePath, label) {
       throw new Error(`${label} was not found: ${filePath}`);
     throw error;
   }
+  if (bytes.byteLength > MAX_JSON_BYTES) {
+    throw new Error(
+      `${label} is larger than ${MAX_JSON_BYTES} bytes: ${filePath}`
+    );
+  }
   const text = decodeUtf8OrThrow(bytes, label, filePath);
   try {
     // Windows editors often save JSON with a UTF-8 byte order mark.
-    return JSON.parse(text.replace(/^\uFEFF/, ''));
+    return { data: JSON.parse(text.replace(/^\uFEFF/, '')), raw: bytes };
   } catch {
     throw new Error(`${label} is invalid JSON: ${filePath}`);
   }
